@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Rip titles from a DVD you own to lossless MKV files, using MakeMKV."""
+import argparse
+import csv
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+import subtitles
+
+DEFAULT_OUT = Path.home() / "Videos" / "dvd-rips"
+# Holds an ntfy topic URL. Anyone who knows the URL can read the notifications.
+NTFY_FILE = Path.home() / ".config" / "dvdrip" / "ntfy-url"
+# MakeMKV attribute ids
+NAME, CHAPTERS, DURATION, BYTES = 2, 8, 9, 11
+STREAM_TYPE, STREAM_LANG = 1, 4
+
+
+class RipError(Exception):
+    pass
+
+
+def notify(message):
+    """Send a phone notification if one is set up. Returns whether it was sent."""
+    try:
+        url = NTFY_FILE.read_text().strip()
+    except FileNotFoundError:
+        return False
+    try:
+        request = urllib.request.Request(url, data=message.encode(), headers={"Title": "DVD rip"})
+        urllib.request.urlopen(request, timeout=15).close()
+        return True
+    except (OSError, ValueError) as error:
+        # A failed notification must never fail the rip.
+        print(f"Warning: could not send the notification: {error}", file=sys.stderr)
+        return False
+
+
+def parse_line(line):
+    """Split a robot-mode line such as TINFO:0,9,0,"1:30:00" into (kind, fields)."""
+    kind, sep, rest = line.rstrip("\r\n").partition(":")
+    if not sep:
+        return None, []
+    return kind, next(csv.reader([rest], escapechar="\\"), [])
+
+
+def seconds(text):
+    total = 0
+    for part in text.split(":"):
+        total = total * 60 + int(part)
+    return total
+
+
+def run_makemkv(args, command, log, on_line):
+    cmd = ["makemkvcon", "-r", "--progress=-same", f"--minlength={args.min_length}", *command]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, errors="replace")
+    except FileNotFoundError:
+        raise RipError("makemkvcon is not installed. Run scripts/install-tools.sh first.")
+    with proc:
+        for line in proc.stdout:
+            kind, fields = parse_line(line)
+            if kind == "MSG" and len(fields) > 3:
+                log.append(fields[3])
+            elif kind:
+                on_line(kind, fields)
+    return proc.returncode
+
+
+def scan(args):
+    disc, titles, log = {}, {}, []
+
+    def on_line(kind, f):
+        if kind == "CINFO":
+            disc[int(f[0])] = f[2]
+        elif kind == "TINFO":
+            titles.setdefault(int(f[0]), {"streams": {}})[int(f[1])] = f[3]
+        elif kind == "SINFO":
+            title = titles.setdefault(int(f[0]), {"streams": {}})
+            title["streams"].setdefault(int(f[1]), {})[int(f[2])] = f[4]
+
+    print(f"Reading the disc in {args.device}. This can take a few minutes.")
+    run_makemkv(args, ["info", f"dev:{args.device}"], log, on_line)
+    titles = {n: t for n, t in titles.items() if DURATION in t}
+    if not titles:
+        raise RipError("No titles found. Is there a DVD in the drive?\n" + "\n".join(log[-8:]))
+    return disc.get(NAME) or "DVD", titles
+
+
+def languages(title, kind):
+    found = [s.get(STREAM_LANG, "?") for s in title["streams"].values() if s.get(STREAM_TYPE) == kind]
+    return ", ".join(dict.fromkeys(found)) or "-"
+
+
+def show(disc_name, titles):
+    print(f"\nDisc: {disc_name}\n")
+    print(f"{'Title':>5}  {'Length':>8}  {'Size':>8}  {'Chapters':>8}  Audio / Subtitles")
+    for number, t in sorted(titles.items()):
+        print(f"{number:>5}  {t[DURATION]:>8}  {int(t.get(BYTES, 0)) / 1e9:>5.1f} GB  "
+              f"{t.get(CHAPTERS, '-'):>8}  {languages(t, 'Audio')} / {languages(t, 'Subtitles')}")
+    print()
+
+
+def choose(titles):
+    longest = max(titles, key=lambda n: seconds(titles[n][DURATION]))
+    answer = input(f"Titles to rip, e.g. 0 or 1,2,3 or all [{longest}, the longest]: ").strip()
+    if not answer:
+        return [longest]
+    if answer.lower() == "all":
+        return sorted(titles)
+    try:
+        return [int(part) for part in answer.split(",")]
+    except ValueError:
+        raise RipError(f"Not a list of title numbers: {answer}")
+
+
+def check_length(path, expected):
+    if not shutil.which("ffprobe"):
+        print("  Warning: ffprobe is not installed, so the length was not checked.")
+        return
+    result = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                             "-of", "csv=p=0", str(path)], capture_output=True, text=True)
+    try:
+        actual = float(result.stdout)
+    except ValueError:
+        raise RipError(f"ffprobe could not read the ripped file: {result.stderr.strip()}")
+    if abs(actual - expected) > max(5, expected * 0.01):
+        raise RipError(f"Length is {actual:.0f}s but the disc says {expected}s. The rip may be incomplete.")
+
+
+def add_subtitles(path, work):
+    """Return the file to keep: a copy with text subtitles, or path itself."""
+    print("  Turning the English subtitles into text")
+    converted = Path(work, "with-text.mkv")
+    with tempfile.TemporaryDirectory(prefix="dvdrip-") as scratch:
+        titles = subtitles.convert(path, converted, scratch)
+    if titles is None:
+        print("  There are no picture subtitles left to convert.")
+        return path
+    print(f"  Added: {', '.join(titles) or 'nothing, as there are no English subtitles'}")
+    return converted
+
+
+def subs(args):
+    for path in args.files:
+        if not path.is_file():
+            raise RipError(f"No such file: {path}")
+    for path in args.files:
+        print(path)
+        with tempfile.TemporaryDirectory(prefix=".partial-", dir=path.parent) as work:
+            try:
+                result = add_subtitles(path, work)
+            except subtitles.SubtitleError as error:
+                raise RipError(f"{path} was not changed: {error}")
+            if result != path:
+                shutil.copystat(path, result)
+                result.replace(path)
+
+
+def rip_title(args, number, title, target):
+    log = []
+
+    def on_line(kind, f):
+        if kind == "PRGV" and int(f[2]):
+            print(f"\r  Title {number}: {100 * int(f[1]) // int(f[2]):>3}%", end="", flush=True)
+
+    # Work in a temporary folder so an interrupted rip never looks finished.
+    with tempfile.TemporaryDirectory(prefix=".partial-", dir=target.parent) as work:
+        code = run_makemkv(args, ["mkv", f"dev:{args.device}", str(number), work], log, on_line)
+        print()
+        files = list(Path(work).glob("*.mkv"))
+        try:
+            if code != 0 or len(files) != 1:
+                raise RipError(f"MakeMKV did not finish title {number} (exit code {code}).")
+            check_length(files[0], seconds(title[DURATION]))
+        except RipError as error:
+            raise RipError(f"{error}\nLast messages from MakeMKV:\n" + "\n".join(log[-8:]))
+        finished = files[0]
+        try:
+            finished = add_subtitles(finished, work)
+        except subtitles.SubtitleError as error:
+            print(f"  Warning: the subtitles are unchanged: {error}\n"
+                  f"  To try again: dvdrip subs '{target}'", file=sys.stderr)
+        if target.exists():
+            raise RipError(f"{target} already exists.")
+        finished.rename(target)
+    print(f"  Saved {target}")
+
+
+def rip(args):
+    disc_name, titles = scan(args)
+    show(disc_name, titles)
+    numbers = list(dict.fromkeys(args.title or choose(titles)))
+    unknown = [n for n in numbers if n not in titles]
+    if unknown:
+        raise RipError(f"No such title on this disc: {', '.join(map(str, unknown))}")
+
+    name = re.sub(r'[/\\:*?"<>|\x00-\x1f]', "_", args.name or disc_name).strip(" .") or "DVD"
+    folder = args.out / name
+    targets = {n: folder / (f"{name}.mkv" if len(numbers) == 1 else f"{name} - t{n:02d}.mkv")
+               for n in numbers}
+    for target in targets.values():
+        if target.exists():
+            raise RipError(f"{target} already exists. Use --name to save under another name.")
+    folder.mkdir(parents=True, exist_ok=True)
+    sizes = [int(titles[n].get(BYTES, 0)) for n in numbers]
+    needed = sum(sizes) + max(sizes)  # adding subtitles makes a temporary second copy
+    if shutil.disk_usage(folder).free < needed * 1.05:
+        raise RipError(f"Not enough free space in {folder}: need about {needed / 1e9:.1f} GB.")
+
+    for number in numbers:
+        rip_title(args, number, titles[number], targets[number])
+    if not args.no_eject and subprocess.run(["eject", args.device]).returncode:
+        print("The rip is finished, but the disc could not be ejected.")
+    notify(f"Finished: {name}")
+
+
+def main():
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--device", default="/dev/sr0", help="DVD drive (default: %(default)s)")
+    common.add_argument("--min-length", type=int, default=120, metavar="SECONDS",
+                        help="ignore titles shorter than this (default: %(default)s)")
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("scan", parents=[common], help="list the titles on the disc")
+    commands.add_parser("notify-test", help="send a test notification")
+    p = commands.add_parser("rip", parents=[common], help="rip titles to MKV")
+    p.add_argument("--title", type=int, action="append", help="title number; repeat for several")
+    p.add_argument("--name", help="name for the output folder and file (default: disc name)")
+    p.add_argument("--out", type=Path, default=DEFAULT_OUT, help="output folder (default: %(default)s)")
+    p.add_argument("--no-eject", action="store_true", help="leave the disc in when finished")
+    p = commands.add_parser("subs", help="add text subtitles to movies that are already ripped")
+    p.add_argument("files", type=Path, nargs="+", metavar="FILE", help="MKV file; it is updated in place")
+    args = parser.parse_args()
+    try:
+        if args.command == "scan":
+            show(*scan(args))
+        elif args.command == "notify-test":
+            if not notify("Test: notifications are working"):
+                raise RipError(f"Not sent. {NTFY_FILE} should hold an ntfy topic URL.")
+            print("Sent.")
+        elif args.command == "subs":
+            subs(args)
+        else:
+            rip(args)
+    except RipError as error:
+        if args.command == "rip":
+            notify(f"Failed: {args.name or 'DVD'}. {str(error).splitlines()[0]}")
+        sys.exit(f"Error: {error}")
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()
