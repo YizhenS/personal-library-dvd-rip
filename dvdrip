@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 import subtitles
+import translate
 
 DEFAULT_OUT = Path.home() / "Videos" / "dvd-rips"
 # Holds an ntfy topic URL. Anyone who knows the URL can read the notifications.
@@ -140,7 +141,7 @@ def add_subtitles(path, work):
     with tempfile.TemporaryDirectory(prefix="dvdrip-") as scratch:
         titles = subtitles.convert(path, converted, scratch)
     if titles is None:
-        print("  There are no picture subtitles left to convert.")
+        print("  Nothing to do: the subtitles are up to date, or there are none to convert.")
         return path
     print(f"  Added: {', '.join(titles) or 'nothing, as there are no English subtitles'}")
     return converted
@@ -160,6 +161,26 @@ def subs(args):
             if result != path:
                 shutil.copystat(path, result)
                 result.replace(path)
+
+
+def translate_files(args):
+    for path in args.files:
+        if not path.is_file():
+            raise RipError(f"No such file: {path}")
+    for path in args.files:
+        print(path)
+        with tempfile.TemporaryDirectory(prefix=".partial-", dir=path.parent) as work:
+            result = Path(work, "translated.mkv")
+            try:
+                left = translate.add_translation(path, result, work, args.to)
+            except subtitles.SubtitleError as error:
+                raise RipError(f"{path} was not changed: {error}")
+            shutil.copystat(path, result)
+            result.replace(path)
+        print(f"  Added: {translate.LANGUAGES[args.to][1]}")
+        if left:
+            print(f"  Left in English, as the model did not translate them: {left}")
+        notify(f"Translated: {path.stem}")
 
 
 def rip_title(args, number, title, target):
@@ -236,6 +257,10 @@ def main():
     p.add_argument("--no-eject", action="store_true", help="leave the disc in when finished")
     p = commands.add_parser("subs", help="add text subtitles to movies that are already ripped")
     p.add_argument("files", type=Path, nargs="+", metavar="FILE", help="MKV file; it is updated in place")
+    p = commands.add_parser("translate", help="add translated subtitles, made on this computer")
+    p.add_argument("files", type=Path, nargs="+", metavar="FILE", help="MKV file; it is updated in place")
+    p.add_argument("--to", choices=translate.LANGUAGES, default="zh",
+                   help="zh is Simplified Chinese, zh-hant is Traditional (default: %(default)s)")
     args = parser.parse_args()
     try:
         if args.command == "scan":
@@ -246,6 +271,8 @@ def main():
             print("Sent.")
         elif args.command == "subs":
             subs(args)
+        elif args.command == "translate":
+            translate_files(args)
         else:
             rip(args)
     except RipError as error:

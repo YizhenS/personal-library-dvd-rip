@@ -13,8 +13,12 @@ from concurrent.futures import ThreadPoolExecutor
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from sentences import regroup
+
 UNKNOWN = "\0"
 MARGIN = 20
+TITLES = ("English", "English (SDH)", "English (foreign dialogue only)")
+VERSION = "2"  # raise this when the text improves, so `dvdrip subs` redoes older files
 SLANT = 0.2  # how far italics lean, in pixels across per pixel up
 
 
@@ -390,9 +394,13 @@ def stream_hashes(path, streams):
     return [line.split(",", 1)[1] for line in result.stdout.splitlines()]
 
 
+def tag(stream, name):
+    return {k.lower(): v for k, v in stream.get("tags", {}).items()}.get(name)
+
+
 def text_tracks(path, pictures, work):
     """OCR the English tracks. Returns a list of (srt file, title, disposition)."""
-    tracks, forced, written = [], [], set()
+    read, tracks, forced, written = [], [], [], set()
     for stream in pictures:
         if stream.get("tags", {}).get("language") != "eng":
             continue
@@ -402,14 +410,17 @@ def text_tracks(path, pictures, work):
         folder = Path(work, f"track{stream['index']}")
         folder.mkdir()
         texts = ocr([rows for _, _, rows, _ in cues], folder)
-        timed = [(start, end, text) for (start, end, _, _), text in zip(cues, texts)]
+        read.append((folder, cues, [(a, b, text) for (a, b, _, _), text in zip(cues, texts)]))
+    for folder, cues, timed in read:
+        others = [track for *_, track in read if track is not timed]
+        texts = [text for *_, text in timed]
         sounds = sum("[" in text for text in texts) > 0.01 * len(texts)
         must_show = [cue for cue, (*_, flag) in zip(timed, cues) if flag]
         versions = [(tracks, timed, *(("English (SDH)", "hearing_impaired") if sounds else ("English", "0")))]
         if must_show and len(must_show) < len(cues):
             versions.append((forced, must_show, "English (foreign dialogue only)", "forced"))
         for group, version, title, disposition in versions:
-            text = srt(version)
+            text = srt(regroup(version, others))
             if text in written:
                 continue
             written.add(text)
@@ -419,51 +430,73 @@ def text_tracks(path, pictures, work):
     return tracks + forced[:1]
 
 
-def convert(source, target, work):
-    """Write target: source plus English text subtitles, with no subtitles on by default.
-
-    Everything in source is copied unchanged. Returns the titles of the new
-    tracks, or None if there was nothing to do and target was not written."""
+def probe(source):
+    """Return (subtitle streams, other streams)."""
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-of", "json", "-show_entries",
-         "stream=index,codec_type,codec_name:stream_tags=language,title:stream_disposition=default",
+         "stream=index,codec_type,codec_name:stream_tags=language,title,dvdrip_version:stream_disposition",
          str(source)], capture_output=True, text=True)
     try:
         streams = json.loads(result.stdout)["streams"]
     except (ValueError, KeyError, TypeError):
         raise SubtitleError(f"ffprobe could not read {source}: {result.stderr.strip()}")
     subs = [s for s in streams if s["codec_type"] == "subtitle"]
-    others = [s for s in streams if s["codec_type"] != "subtitle"]
-    pictures = [s for s in subs if s["codec_name"] == "dvd_subtitle"]
-    if not pictures or any(s["codec_name"] == "subrip" for s in subs):
-        return None
-    tracks = text_tracks(source, pictures, work)
+    return subs, [s for s in streams if s["codec_type"] != "subtitle"]
 
+
+def remux(source, target, others, layout):
+    """Copy source to target with these subtitles, none of them on by default.
+
+    layout lists streams to keep (dicts from probe) and new tracks
+    (srt file, title, disposition, language), in the order players will show them."""
     command = ["ffmpeg", "-v", "error", "-nostdin", "-i", str(source)]
-    for file, _, _ in tracks:
+    new = [item for item in layout if isinstance(item, tuple)]
+    for file, *_ in new:
         command += ["-i", str(file)]
     for s in others:
         command += ["-map", f"0:{s['index']}"]
-    for n in range(len(tracks)):
-        command += ["-map", f"{n + 1}:0"]
-    for s in subs:
-        command += ["-map", f"0:{s['index']}"]
-    command += ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy", "-disposition:s", "0"]
-    for n, (_, title, disposition) in enumerate(tracks):
-        command += [f"-metadata:s:s:{n}", "language=eng", f"-metadata:s:s:{n}", f"title={title}",
-                    f"-disposition:s:{n}", disposition]
-    for n, s in enumerate(subs, len(tracks)):
-        if not s.get("tags", {}).get("title"):
-            command += [f"-metadata:s:s:{n}", "title=DVD original"]
-    result = subprocess.run([*command, str(target)], capture_output=True, text=True)
+    options, made = [], 0
+    for n, item in enumerate(layout):
+        if isinstance(item, tuple):
+            _, title, disposition, language = item
+            made += 1
+            command += ["-map", f"{made}:0"]
+            options += [f"-metadata:s:s:{n}", f"language={language}", f"-metadata:s:s:{n}", f"title={title}",
+                        f"-metadata:s:s:{n}", f"dvdrip_version={VERSION}"]
+        else:
+            command += ["-map", f"0:{item['index']}"]
+            flags = item.get("disposition", {})
+            disposition = "+".join(k for k in ("forced", "hearing_impaired") if flags.get(k)) or "0"
+            if not tag(item, "title"):
+                options += [f"-metadata:s:s:{n}", "title=DVD original"]
+        options += [f"-disposition:s:{n}", disposition]
+    command += ["-map_metadata", "0", "-map_chapters", "0", "-c", "copy", *options, str(target)]
+    result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode:
         raise SubtitleError(f"ffmpeg could not add the subtitles: {result.stderr.strip()[-300:]}")
 
     # Compare every original stream, so a bad copy can never replace a good rip.
-    old = [s["index"] for s in others + subs]
-    new = [*range(len(others)), *range(len(others) + len(tracks), len(old) + len(tracks))]
+    kept = [(s["index"], n) for n, s in enumerate(others)]
+    kept += [(s["index"], len(others) + n) for n, s in enumerate(layout) if not isinstance(s, tuple)]
     with ThreadPoolExecutor(2) as pool:
-        before, after = pool.map(stream_hashes, (source, target), (old, new))
+        before, after = pool.map(stream_hashes, (source, target), zip(*kept))
     if before != after:
         raise SubtitleError("the copy does not match the original, so the original was kept")
-    return [title for _, title, _ in tracks]
+
+
+def convert(source, target, work):
+    """Write target: source plus English text subtitles, with no subtitles on by default.
+
+    Everything in source is copied unchanged. Returns the titles of the new
+    tracks, or None if there was nothing to do and target was not written."""
+    subs, others = probe(source)
+    ours = [s for s in subs if s["codec_name"] == "subrip" and tag(s, "title") in TITLES]
+    if any(tag(s, "dvdrip_version") == VERSION for s in ours):
+        return None
+    subs = [s for s in subs if s not in ours]  # text from an older version is made again
+    pictures = [s for s in subs if s["codec_name"] == "dvd_subtitle"]
+    if not pictures or any(s["codec_name"] == "subrip" and not tag(s, "dvdrip_version") for s in subs):
+        return None
+    tracks = [(*track, "eng") for track in text_tracks(source, pictures, work)]
+    remux(source, target, others, tracks + subs)
+    return [title for _, title, *_ in tracks]

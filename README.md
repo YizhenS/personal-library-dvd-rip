@@ -33,6 +33,12 @@ players draw sharply and let you restyle. For movies you have already ripped:
 ./dvdrip subs ~/Videos/dvd-rips/*/*.mkv
 ```
 
+DVDs often cut a sentence over several subtitles. Those are joined and shown by
+sentence, with at most 2 lines of 42 characters and about 7 seconds at a time.
+
+Running `subs` again skips files that are up to date, and redoes text made by an
+older version of this tool.
+
 No subtitles are on by default. Pick one in your player:
 
 - **English**: dialogue.
@@ -43,6 +49,28 @@ No subtitles are on by default. Pick one in your player:
 - **DVD original**: the untouched pictures from the disc, in every language.
 
 The text is nearly exact but not perfect. Accents in foreign words can be lost.
+
+## Chinese + English subtitles
+
+`dvdrip` can translate the English text into Chinese with a language model that
+runs on this computer. Nothing is sent anywhere. Set it up once (a 19.5 GB
+download; it needs about 22 GB of free memory while it works):
+
+```bash
+./scripts/install-translator.sh
+```
+
+Then, for any movie that has English text subtitles:
+
+```bash
+./dvdrip translate "Movie.mkv"                # Simplified Chinese
+./dvdrip translate --to zh-hant "Movie.mkv"   # Traditional Chinese
+```
+
+This adds one track, "Chinese + English": Chinese on top, and smaller English
+below. It uses the ASS format, which allows two text sizes; this was checked in
+Plex on Apple TV. If it is interrupted, run it again and it carries on. The track
+is off by default, like the others. It is a machine translation, so expect some mistakes.
 
 ## Upscaling
 
